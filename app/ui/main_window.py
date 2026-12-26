@@ -2,14 +2,10 @@
 """Unified Image Tool main window."""
 from __future__ import annotations
 
-import base64
-import io
 import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
-import requests
 from PIL import Image
 from PySide6.QtCore import QEvent, QUrl, Qt, QThread, Signal
 from PySide6.QtGui import QDesktopServices
@@ -42,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.config import load_config, save_config
+from ..core.config import save_config
 from ..core.detector import ONNXDetector, pick_providers
 from ..version import APP_NAME, __version__
 import shutil
@@ -54,14 +50,15 @@ from ..core.export import (
     run_pipeline_on_image,
     state_has_edits,
 )
+from ..core.fetch_image import decode_data_uri, download_image, html_img_src
 from ..core.image_ops import (
-    load_resized,
-    original_size,
     resize_image,
     save_processed,
 )
+from ..core.logging_setup import get_logger
 from ..core.numbering import build_rename_plan, expand_rename_template, build_filename, natural_key
 from ..core.paths import resource_path
+from ..core.state import build_state, has_bitmap
 from .editor_canvas import EditorCanvas
 from .save_dialog import SaveDialog
 from .settings_dialog import SettingsDialog
@@ -69,6 +66,9 @@ from .theme import apply_theme
 from .thumbnail_list import ThumbnailList
 from .tool_panel import ToolPanel
 from .widgets import HeartBadge, HeartProgressBar, RenamePreviewDialog
+
+log = get_logger(__name__)
+
 
 
 class BatchExportWorker(QThread):
@@ -141,43 +141,21 @@ class BatchAutoCensorWorker(QThread):
             self.progress.emit(i + 1, total)
             self.status.emit(f"自动打码: {Path(path).name}")
             state = self._states.get(path)
-            if state is None:
+            # v1.22.3: one loader for both cases -- a missing state AND a
+            # bitmap-less (LRU evicted) one. build_state reloads the pixels
+            # at the same edit resolution the main window uses and carries
+            # over masks/stickers a batch action may have appended.
+            if not has_bitmap(state):
                 try:
-                    orig_pil, _, _ = load_resized(path)
-                    rgb = np.array(orig_pil.convert("RGB"))
-                    orig_size = original_size(path)
-                    state = {
-                        "pil": orig_pil,
-                        "selections": [],
-                        "stickers": [],
-                        "auto_mask": np.zeros(rgb.shape[:2], dtype=bool),
-                        "erase_mask": np.zeros(rgb.shape[:2], dtype=bool),
-                        "orig_size": orig_size,
-                        "preview_size": (rgb.shape[1], rgb.shape[0]),
-                    }
+                    state = build_state(path, prev=state)
                     self._states[path] = state
-                except Exception as e:
-                    print(f"跳过 {path}: {e}")
+                except Exception:
+                    log.exception("批量自动打码：跳过无法读取的图片 %s", path)
                     continue
             rgb = state.get("rgb")
-            if rgb is None and state.get("pil") is not None:
-                rgb = np.array(state["pil"].convert("RGB"))
             if rgb is None:
-                # LRU-evicted state: bitmaps are gone but selections/masks/
-                # preview_size remain -- reload the edit-size bitmap so the
-                # detection runs at the same resolution as the main window.
-                try:
-                    orig_pil, _, _ = load_resized(path)
-                except Exception as e:
-                    print(f"跳过 {path}: {e}")
-                    continue
-                rgb = np.array(orig_pil.convert("RGB"))
-                state["pil"] = orig_pil
-                state.setdefault(
-                    "orig_size", original_size(path))
-                state["preview_size"] = (rgb.shape[1], rgb.shape[0])
-                state.setdefault(
-                    "erase_mask", np.zeros(rgb.shape[:2], dtype=bool))
+                # tolerate a state that only kept the PIL bitmap
+                rgb = np.array(state["pil"].convert("RGB"))
             try:
                 dets = self._detector.detect(
                     rgb[:, :, ::-1],
@@ -195,8 +173,8 @@ class BatchAutoCensorWorker(QThread):
                     ok += 1
                 else:
                     state["auto_mask"] = np.zeros(rgb.shape[:2], dtype=bool)
-            except Exception as e:
-                print(f"自动打码失败 {path}: {e}")
+            except Exception:
+                log.exception("自动打码失败: %s", path)
 
         self.done.emit({
             "ok": ok, "total": total, "cancelled": self._cancel,
@@ -262,7 +240,7 @@ class BatchPipelineWorker(QThread):
             except Exception as e:
                 failed += 1
                 errors.append(f"{Path(path).name}: {e}")
-                print(f"流水线失败 {path}: {e}")
+                log.exception("流水线失败: %s", path)
         self.done.emit({
             "ok": ok, "failed": failed, "total": total,
             "cancelled": self._cancel, "errors": errors,
@@ -307,7 +285,7 @@ class BatchJobWorker(QThread):
                 done_paths.append(path)
             except Exception as e:
                 failed += 1
-                print(f"{self._title} 失败 {path}: {e}")
+                log.exception("%s 失败: %s", self._title, path)
         self.done.emit({
             "ok": ok, "failed": failed, "total": total, "cancelled": self._cancel,
             "done_paths": done_paths,
@@ -341,6 +319,13 @@ class MainWindow(QMainWindow):
         # at image 50 silently disarmed the close warning for the other 250
         self._dirty_paths: set[str] = set()
         self._mini_window = None
+        # Badge/statistics cache (v1.22.3): _thumb_marks used to call .any() on
+        # every image's auto_mask, and the status line re-read it for ALL
+        # images on every canvas change -- on 300 photos that is a scan over
+        # hundreds of megapixels per brush stroke. Invalidate per path when
+        # that path's state actually changes; refresh_badges_all() drops the
+        # whole cache after batch operations.
+        self._marks_cache: dict[str, dict] = {}
 
         self._build_ui()
         self._load_stickers()
@@ -769,23 +754,39 @@ class MainWindow(QMainWindow):
 
         The v1.14.3 fallback that treated the TOP-ROW digits 8/2/4/6 as
         navigation is gone -- it only existed to guess at Fn-overlay keypads.
+
+        v1.23.0: optional WASD (W/A = previous, S/D = next), selected in
+        Settings -> 界面 -> 切换图片按键 (config key nav_keys:
+        both | arrows | wasd).
         """
+        mode = self.config.get("nav_keys", "both") \
+            if hasattr(self, "config") else "both"
+        if mode not in ("both", "arrows", "wasd"):
+            mode = "both"
+        arrows = mode in ("both", "arrows")
+        wasd = mode in ("both", "wasd")
         vk = event.nativeVirtualKey()
-        if vk in self._VK_NUMPAD:
+        if arrows and vk in self._VK_NUMPAD:
             return self._VK_NUMPAD[vk]
         key = event.key()
         mods = event.modifiers()
-        if mods & Qt.KeyboardModifier.KeypadModifier:
+        if arrows and mods & Qt.KeyboardModifier.KeypadModifier:
             if key in self._PAD_PREV:
                 return -1
             if key in self._PAD_NEXT:
                 return 1
             return None
         if not mods:
-            if key in (Qt.Key_Up, Qt.Key_Left):
-                return -1
-            if key in (Qt.Key_Down, Qt.Key_Right):
-                return 1
+            if arrows:
+                if key in (Qt.Key_Up, Qt.Key_Left):
+                    return -1
+                if key in (Qt.Key_Down, Qt.Key_Right):
+                    return 1
+            if wasd:
+                if key in (Qt.Key_W, Qt.Key_A):
+                    return -1
+                if key in (Qt.Key_S, Qt.Key_D):
+                    return 1
         return None
 
     # widgets that legitimately use the arrow keys themselves; a key must never
@@ -988,30 +989,14 @@ class MainWindow(QMainWindow):
         if state is None or "pil" not in state or "orig_size" not in state:
             prev = self.image_states.pop(path, None) or {}
             try:
-                orig_pil, _, _ = load_resized(path)
-                rgb = np.array(orig_pil.convert("RGB"))
-                orig_size = original_size(path)
-                prev_auto = prev.get("auto_mask")
-                prev_erase = prev.get("erase_mask")
-                state = {
-                    "pil": orig_pil,
-                    "selections": [],
-                    "stickers": [],
-                    "auto_mask": (prev_auto if isinstance(prev_auto, np.ndarray)
-                                  and prev_auto.shape == rgb.shape[:2]
-                                  else np.zeros(rgb.shape[:2], dtype=bool)),
-                    "erase_mask": (prev_erase if isinstance(prev_erase, np.ndarray)
-                                   and prev_erase.shape == rgb.shape[:2]
-                                   else np.zeros(rgb.shape[:2], dtype=bool)),
-                    "orig_size": orig_size,
-                    "preview_size": (rgb.shape[1], rgb.shape[0]),
-                }
-                # carry over whatever the partial state held (watermarks
-                # appended by a batch action must survive the first open)
-                state["stickers"] = list(prev.get("stickers") or [])
-                state["selections"] = list(prev.get("selections") or [])
+                # v1.22.3: one constructor for the state dict (core.state),
+                # shared with the batch worker and the pipeline -- the three
+                # hand-written copies had already drifted apart.
+                state = build_state(path, prev=prev)
                 self.image_states[path] = state
+                self._invalidate_marks(path)
             except Exception as e:
+                log.exception("加载图片失败: %s", path)
                 if prev:
                     self.image_states[path] = prev
                 QMessageBox.critical(self, "加载失败", str(e))
@@ -1052,18 +1037,26 @@ class MainWindow(QMainWindow):
             # 刚写入的 auto_mask 用画布上的旧值覆盖回去。
             return
         state = self.image_states.setdefault(self.current_path, {})
-        state["rgb"] = self.canvas.image_np.copy()
-        state["pil"] = Image.fromarray(self.canvas.image_np).convert("RGB")
-        state["preview_size"] = (
-            self.canvas.image_np.shape[1], self.canvas.image_np.shape[0])
+        rgb = self.canvas.image_np
+        # v1.22.3: no more full-image copies on every state change. This runs
+        # on each stroke / slider step / sticker drag frame, and used to
+        # allocate two 2048² buffers (rgb copy + PIL round trip) every time.
+        # Sharing is safe because the canvas never writes into image_np in
+        # place -- set_image installs a private copy and every mask mutation
+        # REBINDS a new array (copy-on-write, see EditorCanvas._push_undo).
+        state["rgb"] = rgb
+        h, w = rgb.shape[:2]
+        pil = state.get("pil")
+        if pil is None or pil.size != (w, h):
+            # Pixels only change when another image is loaded, so the PIL
+            # copy is built once per image instead of once per edit.
+            state["pil"] = Image.fromarray(rgb).convert("RGB")
+        state["preview_size"] = (w, h)
         state["selections"] = list(self.canvas.selections)
         state["stickers"] = list(self.canvas.stickers)
-        state["auto_mask"] = (
-            self.canvas.auto_mask.copy() if self.canvas.auto_mask is not None else None
-        )
-        state["erase_mask"] = (
-            self.canvas.erase_mask.copy() if self.canvas.erase_mask is not None else None
-        )
+        state["auto_mask"] = self.canvas.auto_mask
+        state["erase_mask"] = self.canvas.erase_mask
+        self._invalidate_marks(self.current_path)
         self._touch_state(self.current_path)
         self._evict_image_states()
 
@@ -1129,18 +1122,36 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes([target, rest, sizes[2]])
 
     def _thumb_marks(self, path: str) -> dict:
-        """Badge state for the thumbnail list: auto/manual/sticker/watermark."""
+        """Badge state for the thumbnail list: auto/manual/sticker/watermark.
+
+        Cached per path (v1.22.3) -- see ``_marks_cache``. The expensive part
+        is ``auto_mask.any()``, which scans the whole mask when nothing is
+        detected (the common case for a folder that is mostly clean).
+        """
+        cached = self._marks_cache.get(path)
+        if cached is not None:
+            return cached
         state = self.image_states.get(path)
         if not state:
             return {}
         am = state.get("auto_mask")
         stickers = state.get("stickers") or []
-        return {
+        marks = {
             "auto": bool(am is not None and am.any()),
             "manual": bool(state.get("selections")),
             "sticker": any(not getattr(s, "watermark", False) for s in stickers),
             "watermark": any(getattr(s, "watermark", False) for s in stickers),
         }
+        self._marks_cache[path] = marks
+        return marks
+
+    def _invalidate_marks(self, *paths: str):
+        """Drop cached badge state for the given paths (all when none given)."""
+        if not paths:
+            self._marks_cache.clear()
+            return
+        for p in paths:
+            self._marks_cache.pop(p, None)
 
     def _on_canvas_state_changed(self):
         if self.current_path:
@@ -1295,13 +1306,12 @@ class MainWindow(QMainWindow):
         )
 
     def _apply_batch_rename(self, paths_ordered, prefix, start, digits, clear):
+        # One bulk call: the per-path version emitted displayNamesChanged 300
+        # times for a 300-image rename, i.e. 300 config writes (v1.22.3).
+        mapping = {}
         for i, p in enumerate(paths_ordered):
-            if clear:
-                self.thumbnail_list.set_display_name(p, "")
-            else:
-                name = f"{prefix}{str(start + i).zfill(digits)}"
-                self.thumbnail_list.set_display_name(p, name)
-        self._save_display_names()
+            mapping[p] = "" if clear else f"{prefix}{str(start + i).zfill(digits)}"
+        self.thumbnail_list.set_display_names_bulk(mapping)
 
     @staticmethod
     def _stored_geometry(config) -> bytes | None:
@@ -1332,6 +1342,7 @@ class MainWindow(QMainWindow):
         self.thumbnail_list.clear_all()
         self.image_states.clear()
         self._state_lru.clear()
+        self._invalidate_marks()
         self.current_path = None
         self.canvas.clear_image()
         self._dirty_paths.clear()
@@ -1359,6 +1370,7 @@ class MainWindow(QMainWindow):
         removed = self.thumbnail_list.remove_paths(paths)
         for p in removed:
             self.image_states.pop(p, None)
+            self._invalidate_marks(p)
             if p in self._state_lru:
                 self._state_lru.remove(p)
             # purge the display name from config so a same-named file
@@ -1458,10 +1470,10 @@ class MainWindow(QMainWindow):
             # would overwrite it (the reason the first image kept losing its
             # censor result).
             self._load_path(self.current_path, save_current=False)
-        self.thumbnail_list.refresh_badges(
-            self.thumbnail_list.item_paths(), self._thumb_marks
-        )
-        self._update_thumb_stats()
+        # v1.23.0: refresh_badges_all() also invalidates the marks cache.
+        # Calling refresh_badges() directly left cached marks from the
+        # previous batch on screen after a second batch auto-censor run.
+        self.refresh_badges_all()
         if result.get("cancelled"):
             QMessageBox.information(
                 self, "批量自动打码",
@@ -1474,10 +1486,17 @@ class MainWindow(QMainWindow):
             )
 
     def _any_worker_running(self) -> bool:
+        """True while any background job owns image_states (or the detector).
+
+        v1.22.3: the pipeline worker was missing from this check, so "清空列
+        表 / 移除图片 / 批量转换" could all be started while a pipeline run
+        was iterating the same paths and mutating the same states.
+        """
         return bool(
             (self.auto_worker and self.auto_worker.isRunning())
             or (self.batch_worker and self.batch_worker.isRunning())
             or (self.job_worker and self.job_worker.isRunning())
+            or (self._pipeline_worker and self._pipeline_worker.isRunning())
         )
 
     def clear_manual_selections(self):
@@ -1596,6 +1615,7 @@ class MainWindow(QMainWindow):
         self.refresh_badges_all()
 
     def refresh_badges_all(self):
+        self._invalidate_marks()      # batch operations rewrote many states
         self.thumbnail_list.refresh_badges(
             self.thumbnail_list.item_paths(), self._thumb_marks
         )
@@ -2041,7 +2061,7 @@ class MainWindow(QMainWindow):
                 )
                 return conv
             except Exception as e:
-                print(f"预览失败 {preview_path}: {e}")
+                log.exception("预览失败: %s", preview_path)
                 return None
 
         dlg = PipelinePreviewDialog(files, _render_preview, self)
@@ -2286,50 +2306,27 @@ class MainWindow(QMainWindow):
 
     def _import_url(self, url: str):
         try:
-            resp = requests.get(url, timeout=15)
-            resp.raise_for_status()
-            ctype = resp.headers.get("Content-Type", "")
-            ext = ".png"
-            if "jpeg" in ctype or "jpg" in ctype:
-                ext = ".jpg"
-            elif "webp" in ctype:
-                ext = ".webp"
-            elif "gif" in ctype:
-                ext = ".gif"
-            tmp = Path(tempfile.gettempdir()) / "UnifiedImageTool_drop"
-            tmp.mkdir(parents=True, exist_ok=True)
-            path = tmp / ("download" + ext)
-            path.write_bytes(resp.content)
-            self._add_paths([str(path)])
+            self._add_paths([str(download_image(url))])
         except Exception as e:
+            log.exception("下载图片失败: %s", url)
             QMessageBox.warning(self, "下载图片失败", str(e))
 
     def _import_text(self, text: str):
         text = text.strip()
         try:
             if text.startswith("data:image"):
-                header, encoded = text.split(",", 1)
-                raw = base64.b64decode(encoded)
-                from PIL import Image as PILImage
-                img = PILImage.open(io.BytesIO(raw))
-                tmp = Path(tempfile.gettempdir()) / "UnifiedImageTool_drop"
-                tmp.mkdir(parents=True, exist_ok=True)
-                path = tmp / "base64.png"
-                img.save(path)
-                self._add_paths([str(path)])
+                self._add_paths([str(decode_data_uri(text))])
                 return
             if text.startswith(("http://", "https://")):
                 self._import_url(text)
                 return
-            # try HTML img
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(text, "html.parser")
-            img = soup.find("img")
-            src = img.get("src") if img else None
+            # dropped HTML: import the <img src> it carries
+            src = html_img_src(text)
             if src:
                 if src.startswith("data:image"):
                     self._import_text(src)
                 elif src.startswith(("http://", "https://")):
                     self._import_url(src)
         except Exception as e:
+            log.exception("拖放内容导入失败")
             QMessageBox.warning(self, "导入失败", str(e))

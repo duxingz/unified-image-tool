@@ -138,3 +138,26 @@ def test_settings_dialog_has_theme_combo(qapp, tmp_path, monkeypatch):
     assert dlg.theme_combo.currentData() == "xiaodu"
     dlg.theme_combo.setCurrentIndex(1)
     assert dlg.theme_combo.currentData() == "xiaodunight"
+
+
+def test_second_batch_auto_censor_refreshes_cached_badges(qapp, tmp_path, no_dialogs):
+    """v1.23.0: the marks cache must be invalidated by a batch auto-censor."""
+    from app.ui.main_window import MainWindow
+
+    paths = make_images(tmp_path, 2)
+    w = MainWindow(StubDetector(), default_config())
+    w._add_paths(paths)
+    for p in paths:
+        w.image_states[p] = {
+            "auto_mask": np.zeros((120, 160), dtype=bool),
+            "selections": [], "stickers": [],
+        }
+    w._update_thumb_stats()
+    assert w.thumb_stats_label.text() == "共 2 张 ｜ 已打码 0 ｜ 未打码 2"
+    # simulate the worker writing fresh masks in place (second batch run)
+    for p in paths:
+        w.image_states[p]["auto_mask"] = np.ones((120, 160), dtype=bool)
+    w.current_path = None
+    w._on_auto_censor_done({"ok": 2, "total": 2, "cancelled": False})
+    assert "已打码 2" in w.thumb_stats_label.text()
+    assert "已打码" in w.thumbnail_list.item(0).toolTip()

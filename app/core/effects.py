@@ -9,10 +9,20 @@ RGB = tuple  # (r, g, b)
 
 
 def _mask_bounds(mask: np.ndarray):
-    ys, xs = np.where(mask)
-    if len(xs) == 0:
+    rows = np.flatnonzero(mask.any(axis=1))
+    if rows.size == 0:
         return None
-    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    cols = np.flatnonzero(mask.any(axis=0))
+    return int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
+
+
+def _ensure_out(img: np.ndarray, out: np.ndarray | None) -> np.ndarray:
+    """Return the writable output buffer: copy when None, reuse in place."""
+    if out is None:
+        return img.copy()
+    if out is not img:
+        out[...] = img
+    return out
 
 
 def apply_blur_mask(
@@ -20,17 +30,18 @@ def apply_blur_mask(
     mask: np.ndarray,
     kernel_size=(31, 31),
     alpha: float = 1.0,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Gaussian blur, applied only inside mask (processes only the mask bbox)."""
     if mask.ndim != 2 or not mask.any():
-        return img.copy()
+        return _ensure_out(img, out)
 
     bounds = _mask_bounds(mask)
     if bounds is None:
-        return img.copy()
+        return _ensure_out(img, out)
     x1, y1, x2, y2 = bounds
 
-    out = img.copy()
+    out = _ensure_out(img, out)
     roi = img[y1:y2, x1:x2].copy()
     blurred_roi = cv2.GaussianBlur(roi, kernel_size, 0)
     sub_mask = mask[y1:y2, x1:x2]
@@ -53,14 +64,15 @@ def apply_black_lines_mask(
     spacing: int = 10,
     direction: str = "horizontal",
     alpha: float = 1.0,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Black lines, applied only inside mask."""
     if mask.ndim != 2 or not mask.any():
-        return img.copy()
+        return _ensure_out(img, out)
 
     bounds = _mask_bounds(mask)
     if bounds is None:
-        return img.copy()
+        return _ensure_out(img, out)
     x1, y1, x2, y2 = bounds
 
     lines_layer = img.copy()
@@ -81,7 +93,7 @@ def apply_black_lines_mask(
             if x_start < x_end and y_start < y_end:
                 cv2.line(lines_layer, (x_start, y_start), (x_end, y_end), color, line_thickness)
 
-    out = img.copy()
+    out = _ensure_out(img, out)
     if alpha >= 1.0:
         out[mask] = lines_layer[mask]
     else:
@@ -97,16 +109,15 @@ def apply_white_mist_mask(
     mask: np.ndarray,
     strength: float = 0.8,
     color: RGB = (255, 255, 255),
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """White mist overlay, applied only inside mask."""
     if mask.ndim != 2 or not mask.any():
-        return img.copy()
-    out = img.copy()
-    color_layer = np.full_like(img, color, dtype=np.uint8)
-    out[mask] = (
-        img[mask].astype(np.float32) * (1.0 - strength)
-        + color_layer[mask].astype(np.float32) * strength
-    ).astype(np.uint8)
+        return _ensure_out(img, out)
+    out = _ensure_out(img, out)
+    vals = img[mask].astype(np.float32) * (1.0 - strength)
+    vals += np.asarray(color, dtype=np.float32) * strength
+    out[mask] = vals.astype(np.uint8)
     return out
 
 
@@ -116,19 +127,20 @@ def apply_light_mask(
     intensity: float = 0.8,
     feather: float = 30.0,
     color: RGB = (255, 255, 255),
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Radial light effect, constrained by mask."""
     if mask.ndim != 2 or not mask.any():
-        return img.copy()
+        return _ensure_out(img, out)
 
     bounds = _mask_bounds(mask)
     if bounds is None:
-        return img.copy()
+        return _ensure_out(img, out)
     x1, y1, x2, y2 = bounds
     bw = x2 - x1
     bh = y2 - y1
     if bw <= 0 or bh <= 0:
-        return img.copy()
+        return _ensure_out(img, out)
 
     center_x = bw // 2
     center_y = bh // 2
@@ -140,7 +152,7 @@ def apply_light_mask(
     radial = np.clip(1.0 - dist / max_dist, 0.0, 1.0)
     radial = np.power(radial, 1.0 / (feather / 100.0 + 0.1))
 
-    out = img.copy()
+    out = _ensure_out(img, out)
     roi = img[y1:y2, x1:x2].astype(np.float32)
     color_layer = np.full_like(roi, color, dtype=np.float32)
     weight = radial[..., None] * intensity
@@ -158,19 +170,20 @@ def apply_custom_image_mask(
     mask: np.ndarray,
     custom_rgba: np.ndarray,
     alpha: float | None = None,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Custom RGBA image, fills bounding box and clipped by mask."""
     if mask.ndim != 2 or not mask.any():
-        return img.copy()
+        return _ensure_out(img, out)
 
     bounds = _mask_bounds(mask)
     if bounds is None:
-        return img.copy()
+        return _ensure_out(img, out)
     x1, y1, x2, y2 = bounds
     bw = x2 - x1
     bh = y2 - y1
     if bw <= 0 or bh <= 0:
-        return img.copy()
+        return _ensure_out(img, out)
 
     resized = cv2.resize(custom_rgba, (bw, bh))
     custom_rgb = resized[:, :, :3].astype(np.float32)
@@ -185,7 +198,7 @@ def apply_custom_image_mask(
     blended = custom_a * custom_rgb + (1.0 - custom_a) * roi
     blended = np.clip(blended, 0, 255).astype(np.uint8)
 
-    out = img.copy()
+    out = _ensure_out(img, out)
     sub_mask = mask[y1:y2, x1:x2]
     out[y1:y2, x1:x2][sub_mask] = blended[sub_mask]
     return out
@@ -195,6 +208,7 @@ def apply_pixel_mosaic_mask(
     img: np.ndarray,
     mask: np.ndarray,
     block_size: int = 10,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Pixel block mosaic, applied only inside the mask.
 
@@ -207,11 +221,11 @@ def apply_pixel_mosaic_mask(
     mask changes. Masks passed as CROPS must come from a block-aligned crop
     for this to hold (EditorCanvas._render_drag_stroke aligns it)."""
     if mask.ndim != 2 or not mask.any():
-        return img.copy()
+        return _ensure_out(img, out)
 
     bounds = _mask_bounds(mask)
     if bounds is None:
-        return img.copy()
+        return _ensure_out(img, out)
     x1, y1, x2, y2 = bounds
     block_size = max(1, block_size)
     H, W = img.shape[:2]
@@ -232,7 +246,7 @@ def apply_pixel_mosaic_mask(
         small, (bw, bh), interpolation=cv2.INTER_NEAREST
     )
 
-    out = img.copy()
+    out = _ensure_out(img, out)
     sub_mask = mask[y1:y2, x1:x2]
     grid = pixelated[y1 - ay1:y2 - ay1, x1 - ax1:x2 - ax1]
     out[y1:y2, x1:x2][sub_mask] = grid[sub_mask]

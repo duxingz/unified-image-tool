@@ -7,6 +7,10 @@ import platform
 
 from PIL import Image
 
+from ..core.logging_setup import get_logger
+
+log = get_logger(__name__)
+
 
 def copy_image_to_clipboard(pil_image: Image.Image) -> bool:
     """Copy a PIL image to the Windows clipboard as DIB."""
@@ -29,7 +33,7 @@ def copy_image_to_clipboard(pil_image: Image.Image) -> bool:
                 win32clipboard.CloseClipboard()
             return True
     except ImportError:
-        print("Windows剪贴板操作需要 pywin32。请运行: pip install pywin32")
+        log.warning("Windows剪贴板操作需要 pywin32。请运行: pip install pywin32")
     except Exception as e:
-        print(f"复制图片到剪贴板时发生错误: {e}")
+        log.exception("复制图片到剪贴板时发生错误: %s", e)
     return False

@@ -7,6 +7,7 @@ BatchExportWorker (UI thread wrapper) and by the unit tests.
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,6 @@ import numpy as np
 from .image_ops import (
     compose_image,
     load_original,
-    original_size,
     resize_image,
     save_processed,
 )
@@ -206,13 +206,9 @@ def export_batch(
             status_cb(f"正在处理: {Path(path).name}")
         try:
             state = states.get(path)
-            edited = bool(
-                (state or {}).get("selections") or (state or {}).get("stickers")
-                or ((state or {}).get("auto_mask") is not None
-                    and state["auto_mask"].any())
-                or ((state or {}).get("erase_mask") is not None
-                    and state["erase_mask"].any())
-            )
+            # v1.22.3: single definition of "has censor content" -- the same
+            # four checks used to be duplicated here and in state_has_edits().
+            edited = state_has_edits(state)
             # Fidelity fast path: untouched images are copied byte-for-byte
             # (same format as the source) so size/quality/metadata are 100%
             # preserved - no re-encode, no resample. Only valid when the user
@@ -262,9 +258,10 @@ def export_batch(
             dest = os.path.join(out_dir, name)
 
             if img is None:
-                # untouched PNG -> byte-exact copy (no re-encode)
-                with open(path, "rb") as fsrc, open(dest, "wb") as fdst:
-                    fdst.write(fsrc.read())
+                # untouched image -> byte-exact copy (no re-encode).
+                # shutil.copyfile instead of read()+write(): a 50MB source
+                # used to be pulled into memory whole for no reason.
+                shutil.copyfile(path, dest)
             else:
                 converted, _, pil_fmt, save_kwargs = save_processed(
                     img, save_cfg["fmt"], save_cfg["quality"],
@@ -304,38 +301,22 @@ PIPELINE_ACTION_LABELS = {
 def _ensure_state_loaded(states, path):
     """Load the preview-state for path if absent (thread-safe: no Qt).
 
-    A state that carries `preview_size` + `orig_size` counts as loaded even
-    when the v1.16.0 LRU eviction removed its bitmaps: masks/selections are
-    still valid and compose_from_state reloads the pixels from disk."""
+    v1.22.3: the "already loaded" check now requires an actual BITMAP. It
+    used to accept any state carrying ``preview_size``, which is exactly what
+    the LRU eviction leaves behind after dropping ``pil``/``rgb`` -- so on
+    the 7th+ image the pipeline's 自动打码 action reached
+    ``state["pil"]`` and blew up with KeyError. ``has_bitmap`` keeps the
+    distinction, and ``build_state`` reloads the pixels from disk.
+    """
+    from .state import build_state, has_bitmap
+
     state = states.get(path)
-    if (state is not None and "orig_size" in state
-            and ("pil" in state or "preview_size" in state)):
+    if has_bitmap(state):
         return state
-    from .image_ops import load_resized
-    orig_pil, _, _ = load_resized(path)
-    rgb = np.array(orig_pil.convert("RGB"))
-    new_state = {
-        "pil": orig_pil,
-        "selections": [],
-        "stickers": [],
-        "auto_mask": np.zeros(rgb.shape[:2], dtype=bool),
-        "erase_mask": np.zeros(rgb.shape[:2], dtype=bool),
-        "orig_size": original_size(path),
-        "preview_size": (rgb.shape[1], rgb.shape[0]),
-    }
-    if state:
-        # preserve content appended by earlier batch operations (bitmaps
-        # may have been evicted, but everything else is still authoritative)
-        new_state["stickers"] = list(state.get("stickers") or [])
-        new_state["selections"] = list(state.get("selections") or [])
-        prev_auto = state.get("auto_mask")
-        if isinstance(prev_auto, np.ndarray):
-            new_state["auto_mask"] = prev_auto
-        prev_erase = state.get("erase_mask")
-        if isinstance(prev_erase, np.ndarray):
-            new_state["erase_mask"] = prev_erase
+    new_state = build_state(path, prev=state)
     states[path] = new_state
     return new_state
+
 
 
 def describe_pipeline_action(action) -> str:

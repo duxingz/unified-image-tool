@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from PIL import Image
+from PIL import Image, ImageOps
 from PySide6.QtCore import QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractItemView, QListWidget, QListWidgetItem
@@ -21,6 +21,15 @@ _HIGHLIGHT_COLOR = QColor("#1E88E5")
 
 
 def _pil_to_qpixmap(img: Image.Image, size: int) -> QPixmap:
+    # Phone photos store orientation only in EXIF; without this the thumbnail
+    # lies sideways while the editor/export (which do exif_transpose) show it
+    # upright.
+    try:
+        orientation = img.getexif().get(0x0112, 1)
+    except Exception:
+        orientation = 1
+    if orientation not in (None, 1):
+        img = ImageOps.exif_transpose(img)
     img = img.convert("RGB")
     img.thumbnail((size, size), Image.LANCZOS)
     data = img.tobytes("raw", "RGB")
@@ -39,6 +48,10 @@ class ThumbnailList(QListWidget):
         self._paths: list[str] = []
         self._base_pixmaps: dict[str, QPixmap] = {}
         self._badges: dict[str, dict] = {}
+        # path -> item index (v1.22.3): _item_for_path() used to scan the whole
+        # list, and refresh_badges() calls it once per image, so a 300-image
+        # badge refresh was O(n²) linear scans.
+        self._item_by_path: dict[str, QListWidgetItem] = {}
         self._highlight: set = set()  # paths briefly outlined after a drop
         # In-app display names (config-persisted; disk files are never renamed)
         self._display_names: dict[str, str] = {}
@@ -78,11 +91,13 @@ class ThumbnailList(QListWidget):
         self._paths = list(paths)
         self._base_pixmaps.clear()
         self._badges.clear()
+        self._item_by_path.clear()
         self.clear()
         for p in paths:
             item = QListWidgetItem()
             item.setData(Qt.UserRole, p)
             self.addItem(item)
+            self._item_by_path[p] = item
             self._load_thumb(item, p)
         if self.count() > 0:
             self.setCurrentRow(0)
@@ -93,6 +108,13 @@ class ThumbnailList(QListWidget):
         self._suspend_item_changed = True
         try:
             with Image.open(path) as img:
+                # Big photos only need a 2x thumbnail-sized decode. JPEG's
+                # draft() scales during decode (~6x faster on 12MP images);
+                # other formats ignore it harmlessly.
+                try:
+                    img.draft("RGB", (self._thumb_size * 2, self._thumb_size * 2))
+                except Exception:
+                    pass
                 img.load()
                 pix = _pil_to_qpixmap(img, self._thumb_size)
                 item.setIcon(pix)
@@ -167,12 +189,40 @@ class ThumbnailList(QListWidget):
             self._suspend_item_changed = False
         self.displayNamesChanged.emit()
 
+    def set_display_names_bulk(self, mapping: dict):
+        """Apply many display names in ONE pass and emit ONCE.
+
+        v1.22.3: a batch rename of 300 images used to call set_display_name()
+        300 times, and every call emitted displayNamesChanged -- which the main
+        window persists to config.json. That was 300 full JSON writes for one
+        user action.
+        """
+        if not mapping:
+            return
+        self._suspend_item_changed = True
+        self.blockSignals(True)
+        try:
+            for path, name in mapping.items():
+                name = (name or "").strip()
+                if not name:
+                    self._display_names.pop(path, None)
+                else:
+                    self._display_names[path] = name
+                item = self._item_by_path.get(path)
+                if item is not None:
+                    item.setText(name or os.path.basename(path))
+        finally:
+            self.blockSignals(False)
+            self._suspend_item_changed = False
+        self.displayNamesChanged.emit()
+
     def clear_all(self):
         """Empty the whole working list (disk files are never touched)."""
         self._autoscroll_timer.stop()
         self._paths = []
         self._base_pixmaps.clear()
         self._badges.clear()
+        self._item_by_path.clear()
         self._display_names.clear()
         self._highlight.clear()
         self._reorder_active = False
@@ -391,45 +441,6 @@ class ThumbnailList(QListWidget):
         sb.setValue(sb.value() + self._autoscroll_dir * 12)
         self._update_reorder(self._mouse_pos)
 
-    def _target_row(self, pos, cur):
-        """Insert row for the cursor position (None = keep current).
-
-        Dragging onto the left half of a thumbnail inserts before it, onto
-        the right half inserts after it - so the hovered item visibly gets
-        pushed aside in the direction of the drag. In single-column layout
-        the top/bottom half decides instead. Dropping below the last item
-        moves the image to the end."""
-        it = self.itemAt(pos.toPoint())
-        count = self.count()
-        if it is None:
-            # gaps between thumbnails: locate the nearest grid cell so the
-            # push-aside keeps working while the cursor travels the gaps
-            grid = self.gridSize()
-            cols = max(1, self.viewport().width() // grid.width())
-            guess = (int(pos.y()) // grid.height()) * cols + int(pos.x()) // grid.width()
-            if guess >= count:
-                last = count - 1
-                rect = self.visualItemRect(self.item(last)) if last >= 0 else None
-                if rect is not None and pos.y() >= rect.bottom() and last != cur:
-                    return last
-                return cur
-            it = self.item(min(guess, count - 1))
-            if it is None or it is self._reorder_item:
-                return cur
-        if it is self._reorder_item:
-            return cur
-        row = self.row(it)
-        rect = self.visualItemRect(it)
-        multi_col = rect.width() < self.viewport().width() * 0.8
-        if multi_col:
-            after = pos.x() > rect.center().x()
-        else:
-            after = pos.y() > rect.center().y()
-        target = row + 1 if after else row
-        if cur < target:
-            target -= 1  # removing the dragged item first shifts the slot
-        return max(0, min(count - 1, target))
-
     def sort_paths(self, key, reverse: bool = False):
         """Reorder the list by ``key`` (e.g. natural_key); keeps the current
         item selected. Pixmaps/badges follow the items (path-keyed caches)."""
@@ -463,6 +474,7 @@ class ThumbnailList(QListWidget):
             if p in wanted:
                 self.takeItem(i)
                 removed.append(p)
+                self._item_by_path.pop(p, None)
                 self._base_pixmaps.pop(p, None)
                 self._badges.pop(p, None)
         self._paths = [p for p in self._paths if p not in wanted]
@@ -493,6 +505,7 @@ class ThumbnailList(QListWidget):
             item = QListWidgetItem()
             item.setData(Qt.UserRole, p)
             self.addItem(item)
+            self._item_by_path[p] = item
             self._load_thumb(item, p)
         self._refresh_icons()
 
@@ -528,11 +541,8 @@ class ThumbnailList(QListWidget):
             self.set_badge(p, status_fn(p))
 
     def _item_for_path(self, path: str):
-        for i in range(self.count()):
-            item = self.item(i)
-            if item is not None and item.data(Qt.UserRole) == path:
-                return item
-        return None
+        """The list item holding ``path`` (dict lookup since v1.22.3)."""
+        return self._item_by_path.get(path)
 
     @staticmethod
     def _paint_badge(base: QPixmap, marks: dict, order=None, highlight=False) -> QPixmap:

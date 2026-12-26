@@ -6,7 +6,11 @@ import json
 import os
 from pathlib import Path
 
+from .logging_setup import get_logger
 from .paths import resource_path
+from ..version import __version__
+
+log = get_logger(__name__)
 
 APP_NAME = "AutomaticCoding2"
 CONFIG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / APP_NAME
@@ -15,7 +19,13 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 # Marks a config file as produced by this UI version. Config files written by
 # older versions are migrated once so bundled default-value changes actually
 # take effect for existing users.
-UI_VERSION = "1.14.5"
+#
+# v1.22.3: this used to be the frozen literal "1.14.5" while the app had moved
+# on to 1.22.x, so every config written for eight versions claimed to be from
+# 1.14.5 -- and the migration ladder below (which compares against exact
+# marker strings) could never be extended correctly. Derive it from the real
+# version; add new steps to the ladder in load_config().
+UI_VERSION = __version__
 
 # Model class internal keys -> display names (vagina is shown as pussy)
 CLASS_KEYS = ["nipple", "vagina", "penis", "anus", "pubic_hair"]
@@ -81,6 +91,7 @@ def default_config() -> dict:
         "detect_size": 1024,
         "use_gpu": True,
         "theme": "xiaodu",   # v1.19.0: the original light/dark skins are gone
+        "nav_keys": "both",  # v1.23.0: both | arrows | wasd
         "default_save_fmt": "PNG",
         "default_strip_meta": "strip",
         "edit_defaults": {
@@ -181,15 +192,43 @@ def load_config() -> dict:
                 # persist the migration so it only ever runs once
                 save_config(cfg)
     except Exception:
-        pass
+        # A corrupt/hand-edited config must not stop the app from starting,
+        # but it used to vanish silently -- log it so "my settings keep
+        # resetting" has something to look at.
+        log.exception("读取配置失败，使用默认值: %s", CONFIG_PATH)
     return cfg
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: dict) -> bool:
+    """Persist ``cfg``; returns False when the write failed.
+
+    Failures are logged (not swallowed): a read-only install location or a
+    full disk used to lose every setting silently.
+    """
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(
             json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        return True
     except Exception:
-        pass
+        log.exception("保存配置失败: %s", CONFIG_PATH)
+        return False
+
+
+def config_writable() -> bool:
+    """Cheap probe: can settings actually be persisted here?
+
+    Used once at startup to warn the user (instead of every setting silently
+    disappearing on the next launch, which is how a read-only install folder
+    used to behave).
+    """
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        probe = CONFIG_DIR / ".write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except Exception:
+        log.exception("配置目录不可写: %s", CONFIG_DIR)
+        return False

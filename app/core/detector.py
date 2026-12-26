@@ -264,9 +264,15 @@ class ONNXDetector:
 
             cand_boxes = boxes_xyxy[keep]
             cand_scores = cls_scores[keep]
+            # cv2.dnn.NMSBoxes expects [x, y, width, height].  Passing xyxy
+            # made it use x2/y2 as width/height, so every overlap test was
+            # wrong (duplicate boxes kept or good boxes suppressed).
+            nms_boxes_wh = cand_boxes.copy()
+            nms_boxes_wh[:, 2] = cand_boxes[:, 2] - cand_boxes[:, 0]
+            nms_boxes_wh[:, 3] = cand_boxes[:, 3] - cand_boxes[:, 1]
             # NMS per class
             nms_indices = cv2.dnn.NMSBoxes(
-                cand_boxes.tolist(),
+                nms_boxes_wh.tolist(),
                 cand_scores.tolist(),
                 score_threshold=conf_threshold,
                 nms_threshold=iou_threshold,

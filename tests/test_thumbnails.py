@@ -40,3 +40,13 @@ def test_refresh_badges_applies_status_fn(qapp, tmp_path):
     tl.refresh_badges([str(p1), str(p2)], status_fn)
     assert "已打码" in tl.item(0).toolTip()
     assert "已打码" not in tl.item(1).toolTip()
+
+
+def test_thumbnail_applies_exif_orientation(qapp, tmp_path):
+    p = tmp_path / "rotated.jpg"
+    exif = Image.Exif(); exif[0x0112] = 6  # rotate 90 CW -> portrait
+    Image.new("RGB", (400, 200), (30, 60, 90)).save(p, exif=exif)
+    tl = ThumbnailList()
+    tl.add_paths([str(p)])
+    pm = tl._base_pixmaps[str(p)]
+    assert pm.height() > pm.width(), f"EXIF-rotated thumbnail still sideways: {pm.width()}x{pm.height()}"

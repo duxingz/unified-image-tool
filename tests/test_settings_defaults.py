@@ -27,6 +27,7 @@ def test_default_config_values():
     assert cfg["auto_mask_dilate"] == 5
     assert cfg["show_mask_overlay"] is True
     assert cfg["theme"] == "xiaodu"
+    assert cfg["nav_keys"] == "both"
 
 
 def test_tool_panel_defaults_follow_config(qapp):

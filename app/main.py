@@ -2,7 +2,6 @@
 """Unified Image Tool entry point."""
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -15,8 +14,9 @@ from PySide6.QtCore import Qt, QLockFile
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMessageBox, QSplashScreen
 
-from app.core.config import CONFIG_DIR, load_config, save_config
+from app.core.config import CONFIG_DIR, config_writable, load_config, save_config
 from app.core.detector import ONNXDetector, pick_providers
+from app.core.logging_setup import get_logger, setup_logging
 from app.core.paths import resource_path
 from app.ui.main_window import MainWindow
 from app.ui.theme import apply_theme
@@ -54,6 +54,11 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("UnifiedImageTool")
+    # v1.22.3: file logging first -- in a windowed build sys.stdout is None,
+    # so anything that fails before this point leaves no trace at all.
+    setup_logging(CONFIG_DIR)
+    log = get_logger("main")
+    log.info("启动 %s v%s", APP_NAME, __version__)
     icon_path = resource_path("app/assets/icon.png")
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
@@ -83,6 +88,13 @@ def main() -> int:
 
     config = load_config()
     apply_theme(app, config.get("theme", "xiaodu"))
+    if not config_writable():
+        QMessageBox.warning(
+            None, "设置无法保存",
+            f"配置目录不可写：\n{CONFIG_DIR}\n\n"
+            "程序可以正常使用，但所有设置（模型、主题、打码参数）重启后会恢复默认。\n"
+            f"详细原因见日志：{CONFIG_DIR / 'app.log'}",
+        )
 
     # Resolve model path; fallback to first available ONNX in models/
     model_path = config.get("model_path", "")
@@ -103,8 +115,12 @@ def main() -> int:
         providers = pick_providers(config.get("use_gpu", True))
         detector = ONNXDetector(model_path, providers=providers)
     except Exception as e:
+        log.exception("模型加载失败: %s", model_path)
         splash.close()
-        QMessageBox.critical(None, "模型加载失败", str(e))
+        QMessageBox.critical(
+            None, "模型加载失败",
+            f"{e}\n\n详细原因见日志：{CONFIG_DIR / 'app.log'}",
+        )
         return 1
 
     splash.close()

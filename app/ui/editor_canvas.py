@@ -125,6 +125,8 @@ class EditorCanvas(QGraphicsView):
         # instead of re-composing every committed selection (the old code did
         # N full-image passes per frame, which made painting crawl).
         self._composed_base: np.ndarray | None = None
+        # Censor-only layer (no stickers) used by the sticker-drag fast path.
+        self._censor_layer: Image.Image | None = None
         # Live-drag state (incremental rendering): how many stroke points have
         # already been rendered into the live image, and the live image itself.
         self._rendered_upto = 0
@@ -195,24 +197,30 @@ class EditorCanvas(QGraphicsView):
         image_px = self.brush_size
         if self.tool == "eraser":
             image_px += 2 * self._eraser_grow()
-        diameter = int(round(image_px * zoom))
-        # keep the pixmap sane: tiny brushes still need a visible ring, and a
-        # huge one would allocate a giant cursor (the ring is still drawn at the
-        # real size, the clamp only bounds the pixmap)
-        size = max(8, min(200, diameter))
+        diameter = max(1, int(round(image_px * zoom)))
+        # v1.23.0: the pixmap can be 8px (hotspot) but the ring is drawn at
+        # the TRUE scaled diameter inside it, so tiny brushes no longer show
+        # an 8px ring for a 2px brush; the cap is raised to 1024 so high zoom
+        # x large brush no longer caps the ring at 200px.
+        size = max(8, min(1024, diameter))
         pm = QPixmap(size, size)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(255, 255, 255, 220), 2))
-        r = size // 2
-        p.drawEllipse(1, 1, size - 2, size - 2)
+        if diameter >= size:
+            ring = size - 2
+        else:
+            ring = max(2, diameter)
+        pen_w = 2 if ring >= 10 else 1
+        p.setPen(QPen(QColor(255, 255, 255, 220), pen_w))
+        off = (size - ring) / 2.0
+        p.drawEllipse(QRectF(off, off, ring, ring))
         if self.tool == "eraser":
+            r = size // 2
             p.drawLine(r - 5, r - 5, r + 5, r + 5)
             p.drawLine(r - 5, r + 5, r + 5, r - 5)
         p.end()
         return pm, size // 2
-
     def _make_lasso_cursor(self) -> QCursor:
         pm = QPixmap(32, 32)
         pm.fill(Qt.transparent)
@@ -259,6 +267,7 @@ class EditorCanvas(QGraphicsView):
         self._redo_stack.clear()
         self._manual_undo_stack.clear()
         self._composed_base = None
+        self._censor_layer = None
         self._padded = False
         self._rebuild()
         self.zoomChanged.emit(1.0)
@@ -383,33 +392,43 @@ class EditorCanvas(QGraphicsView):
     def _make_preview_image(self) -> np.ndarray:
         """Recompute the WYSIWYG image with manual selections, auto masks and stickers."""
         if self.original_pil is None:
+            self._censor_layer = None
             if self.image_np is None:
                 return np.zeros((1, 1, 3), dtype=np.uint8)
             return self.image_np
 
-        auto_masks = []
+        # Cache the censor-only layer: moving a sticker later reuses it and
+        # only re-pastes stickers instead of re-censoring the whole image.
+        self._censor_layer = self._compose_censor_layer()
+        img = self._censor_layer.copy()
+        for st in self.stickers:
+            img = paste_sticker(img, st, self.sticker_library)
+        return np.array(img.convert("RGB"))
+
+    def _auto_mask_selections(self):
         if self.auto_mask is not None and self.auto_mask.any():
-            auto_masks = [MaskSelection(
+            return [MaskSelection(
                 self.auto_mask,
                 effect=self.auto_params.get("auto_effect", "blur"),
                 strength=int(self.auto_params.get("auto_strength", 15)),
             )]
+        return []
 
+    def _compose_censor_layer(self) -> Image.Image:
+        """Original + manual selections + auto masks + erase (no stickers)."""
         # Merge config params into auto_params so preview matches export
         # (export spreads config params the same way, see BatchExportWorker).
-        composed = compose_image(
+        return compose_image(
             self.original_pil,
             self.selections,
-            auto_masks,
-            self.stickers,
+            self._auto_mask_selections(),
+            [],
             self.sticker_library,
             params=self.params,
             auto_params={**self.params, **self.auto_params},
             auto_sticker_rgba=None,
             erase_mask=self.erase_mask,
         )
-        return np.array(composed.convert("RGB"))
-
     # ------------------------------------------------------------------
     def set_show_original(self, on: bool):
         """Hold-to-compare: show the pristine original while held."""
@@ -573,6 +592,74 @@ class EditorCanvas(QGraphicsView):
         prev = self._drag_points[upto - 1] if upto > 0 else None
         return new_pts, prev
 
+    def _stroke_needs_exact_preview(self, x1, y1, x2, y2) -> bool:
+        """True when the fast crop preview cannot match the final compose.
+
+        The fast path paints the new stroke onto _composed_base, which already
+        has auto masks and stickers applied and reflects the OLD erase layer.
+        Final compose applies manual selections FIRST, then auto masks, then
+        stickers, and punch-through clears erase under the new stroke. Any
+        overlap with those later layers changes order/input, so fall back to
+        a full exact recompose of the prospective state.
+        """
+        if self.auto_mask is not None and self.auto_mask.any():
+            if self._overlay_mask is None:
+                return True
+            if self._overlay_mask[y1:y2, x1:x2].any():
+                return True
+        if self.erase_mask is not None and self.erase_mask[y1:y2, x1:x2].any():
+            return True
+        for st in self.stickers:
+            r = self._sticker_bbox_scene(st)
+            if r is None:
+                continue
+            if not (r.right() <= x1 or r.left() >= x2
+                    or r.bottom() <= y1 or r.top() >= y2):
+                return True
+        return False
+
+    def _compose_with_preview_selection(self) -> np.ndarray:
+        """Exact prospective preview for an in-progress brush stroke."""
+        w = self.image_np.shape[1]
+        h = self.image_np.shape[0]
+        sel = BrushSelection(
+            list(self._drag_points), self.brush_size,
+            effect=self.current_effect, strength=self.current_strength,
+        )
+        erase = self.erase_mask
+        if erase is not None and erase.any():
+            area = np.array(sel.to_mask((w, h)).convert("L")) > 127
+            if area.any():
+                erase = erase & ~area
+        composed = compose_image(
+            self.original_pil, list(self.selections) + [sel],
+            self._auto_mask_selections(), self.stickers, self.sticker_library,
+            params=self.params,
+            auto_params={**self.params, **self.auto_params},
+            auto_sticker_rgba=None, erase_mask=erase,
+        )
+        return np.array(composed.convert("RGB"))
+
+    def _prospective_erase_mask(self, points) -> np.ndarray:
+        h, w = self.image_np.shape[:2]
+        base = self.erase_mask
+        if base is None:
+            base = np.zeros((h, w), dtype=bool)
+        stroke = self._stroke_mask(points, self.brush_size)
+        grow = self._eraser_grow()
+        if grow:
+            stroke = expand_mask(stroke, grow)
+        return base | stroke
+
+    def _erase_preview_needs_exact(self) -> bool:
+        # Erasing an earlier layer changes the input to later layers; with
+        # >=2 layers (manual + auto, or two manual) the fast paster can drift
+        # near the erase boundary with neighbourhood effects like blur.
+        layers = sum(1 for s in self.selections if getattr(s, "applied", True))
+        if self.auto_mask is not None and self.auto_mask.any():
+            layers += 1
+        return layers >= 2
+
     def _render_drag_stroke(self):
         """Re-render the in-progress brush stroke from the pre-stroke base.
 
@@ -618,6 +705,11 @@ class EditorCanvas(QGraphicsView):
         block = max(1, int(self.current_strength))
         x1 -= x1 % block
         y1 -= y1 % block
+        if self._stroke_needs_exact_preview(x1, y1, x2, y2):
+            self._live_img = self._compose_with_preview_selection()
+            self._rendered_upto = len(self._drag_points)
+            self._render_scene(self._live_img)
+            return
         seg_mask = self._stroke_mask(self._drag_points, self.brush_size,
                                      bbox=(x1, y1, x2, y2))
         # .copy() matters: Image.fromarray may SHARE memory with a contiguous
@@ -643,6 +735,28 @@ class EditorCanvas(QGraphicsView):
             return
         new_pts, prev = self._stroke_new_segment()
         if not new_pts:
+            return
+        if self._erase_preview_needs_exact():
+            erase_new = self._prospective_erase_mask(self._drag_points)
+            composed = compose_image(
+                self.original_pil, self.selections,
+                self._auto_mask_selections(), self.stickers,
+                self.sticker_library, params=self.params,
+                auto_params={**self.params, **self.auto_params},
+                auto_sticker_rgba=None, erase_mask=erase_new,
+            )
+            self._live_img = np.array(composed.convert("RGB"))
+            if self.auto_mask is not None and self.auto_mask.any():
+                m = self.auto_mask.copy()
+                dilate = int(self.auto_params.get("auto_mask_dilate", 0))
+                if dilate > 0:
+                    m = expand_mask(m, dilate)
+                m &= ~erase_new
+                self._overlay_mask = m
+            else:
+                self._overlay_mask = None
+            self._rendered_upto = len(self._drag_points)
+            self._render_scene(self._live_img)
             return
         if prev is not None:
             new_pts = [prev] + new_pts
@@ -907,6 +1021,11 @@ class EditorCanvas(QGraphicsView):
                 self.setCursor(Qt.ArrowCursor)
             elif self.tool == "brush" and self._drag_points:
                 pts = self._drag_points
+                # v1.23.0: include the release position itself (fast drags
+                # may not deliver a move event at the final point).
+                if (abs(pos.x() - pts[-1][0]) > 1e-6
+                        or abs(pos.y() - pts[-1][1]) > 1e-6):
+                    pts.append((pos.x(), pos.y()))
                 if len(pts) >= 1:
                     sel = BrushSelection(
                         pts, self.brush_size, effect=self.current_effect,
@@ -918,6 +1037,9 @@ class EditorCanvas(QGraphicsView):
                 self._rebuild()
                 self.state_changed.emit()
             elif self.tool == "eraser" and self._drag_points:
+                if (abs(pos.x() - self._drag_points[-1][0]) > 1e-6
+                        or abs(pos.y() - self._drag_points[-1][1]) > 1e-6):
+                    self._drag_points.append((pos.x(), pos.y()))
                 self._apply_erase_points(self._drag_points)
                 self._drag_points = []
                 self._rebuild()
@@ -1065,8 +1187,18 @@ class EditorCanvas(QGraphicsView):
         """Re-render the current scene (overlay follows every rebuild)."""
         if self.image_np is None:
             return
+        if self._sticker_drag and self._censor_layer is not None:
+            # v1.23.0: moving/rotating/resizing a sticker only changes the
+            # sticker layer, not the censor pass. Re-paste onto the cached
+            # censor-only image instead of recomposing every selection.
+            img = self._censor_layer.copy()
+            for st in self.stickers:
+                img = paste_sticker(img, st, self.sticker_library)
+            composed = np.array(img.convert("RGB"))
+            self._composed_base = composed
+            self._render_scene(composed)
+            return
         self._rebuild()
-
     def _begin_sticker_drag(self, pos) -> bool:
         """Handle press on the pointer tool. True = consumed by sticker edit.
 

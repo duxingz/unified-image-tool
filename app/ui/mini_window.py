@@ -9,9 +9,6 @@ private mosaic-type combo, so results differed from the main window; that
 old pipeline is gone."""
 from __future__ import annotations
 
-import base64
-import io
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -24,11 +21,16 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.detector import ONNXDetector
+from ..core.fetch_image import decode_data_uri, download_image, html_img_src
 from ..core.image_ops import compose_image, load_original, load_resized
+from ..core.logging_setup import get_logger
+from ..core.paths import unique_temp_path
 from ..core.selection import MaskSelection, normalize_effect
 from .clipboard import copy_image_to_clipboard
 from .theme import SPACE
 from .widgets import SectionCard
+
+log = get_logger(__name__)
 
 
 class MiniWindow(QWidget):
@@ -107,7 +109,7 @@ class MiniWindow(QWidget):
         Returns (processed_PIL, detection_count) or (None, 0) when nothing
         was detected; raises on load/detect errors (caller reports them)."""
         cfg = self.config
-        edit_pil, _, _ = load_resized(path)
+        edit_pil, _, _ = load_resized(path, need_display=False)
         rgb = np.array(edit_pil.convert("RGB"))
         orig = load_original(path)
 
@@ -157,65 +159,39 @@ class MiniWindow(QWidget):
     def _save_temp_and_report(self, pil_img: Image.Image, source_path: str):
         try:
             suffix = Path(source_path).suffix or ".png"
-            tmp_dir = Path(tempfile.gettempdir()) / "AutomaticCoding2_mini"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            out = tmp_dir / (Path(source_path).stem + "_processed" + suffix)
+            # unique name: two same-named sources used to overwrite each other
+            out = unique_temp_path("mini_", suffix, subdir="AutomaticCoding2_mini")
             if suffix.lower() in (".jpg", ".jpeg"):
                 pil_img.convert("RGB").save(out, quality=100)
             else:
                 pil_img.save(out)
             self.status_label.setText(f"已保存到: {out}")
         except Exception as e:
+            log.exception("迷你窗口保存失败")
             self.status_label.setText(f"处理完成，但复制/保存失败: {e}")
 
     def download_and_process(self, url: str):
         self.status_label.setText("正在下载图片...")
         try:
-            import requests
-
-            resp = requests.get(url, timeout=15)
-            resp.raise_for_status()
-            if "image" not in resp.headers.get("Content-Type", ""):
-                self.status_label.setText("链接内容似乎不是图片。")
-                return
-            tmp = Path(tempfile.gettempdir()) / "AutomaticCoding2_mini"
-            tmp.mkdir(parents=True, exist_ok=True)
-            ext = ".png"
-            ctype = resp.headers.get("Content-Type", "")
-            if "jpeg" in ctype or "jpg" in ctype:
-                ext = ".jpg"
-            elif "webp" in ctype:
-                ext = ".webp"
-            elif "gif" in ctype:
-                ext = ".gif"
-            path = tmp / ("downloaded" + ext)
-            path.write_bytes(resp.content)
-            self.process_path(str(path))
+            # v1.22.3: shared importer -- unique temp names, no duplicate of
+            # the main window's download/base64/HTML logic.
+            self.process_path(str(download_image(url)))
         except Exception as e:
+            log.exception("下载图片失败: %s", url)
             self.status_label.setText(f"下载图片错误: {e}")
 
     def process_base64(self, data_uri: str):
         self.status_label.setText("处理内嵌图片...")
         try:
-            header, encoded = data_uri.split(",", 1)
-            raw = base64.b64decode(encoded)
-            img = Image.open(io.BytesIO(raw))
-            tmp = Path(tempfile.gettempdir()) / "AutomaticCoding2_mini"
-            tmp.mkdir(parents=True, exist_ok=True)
-            path = tmp / "base64_image.png"
-            img.save(path)
-            self.process_path(str(path))
+            self.process_path(str(decode_data_uri(data_uri)))
         except Exception as e:
+            log.exception("Base64 图片导入失败")
             self.status_label.setText(f"处理Base64图片错误: {e}")
 
     def process_html_text(self, text: str):
         self.status_label.setText("解析HTML拖放数据...")
         try:
-            from bs4 import BeautifulSoup
-
-            soup = BeautifulSoup(text, "html.parser")
-            img = soup.find("img")
-            src = img.get("src") if img else None
+            src = html_img_src(text)
             if not src:
                 self.status_label.setText("无法识别拖放内容。")
                 return
@@ -226,4 +202,5 @@ class MiniWindow(QWidget):
             else:
                 self.status_label.setText("无法识别的图片链接。")
         except Exception as e:
+            log.exception("HTML 拖放解析失败")
             self.status_label.setText(f"解析HTML拖放数据时出错: {e}")

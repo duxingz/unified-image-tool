@@ -13,6 +13,8 @@ import hashlib
 import json
 import os
 import sys
+import atexit
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -54,6 +56,7 @@ for _n in ("information", "warning", "critical", "question"):
     setattr(QMessageBox, _n, staticmethod(lambda *a, **k: QMessageBox.Yes))
 
 tmp = Path(tempfile.mkdtemp(prefix="uit_selfcheck_"))
+atexit.register(shutil.rmtree, tmp, ignore_errors=True)
 print(f"workdir: {tmp}\n", flush=True)
 
 # ---------------------------------------------------------------- isolation

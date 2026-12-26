@@ -13,30 +13,22 @@ from PySide6.QtGui import (
     QFont,
     QIcon,
     QImage,
-    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QRegion,
-    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
-    QDoubleSpinBox,
     QFrame,
     QGridLayout,
-    QGraphicsPixmapItem,
-    QGraphicsScene,
-    QGraphicsView,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -53,287 +45,6 @@ def numpy_to_qimage(arr: np.ndarray) -> QImage:
     h, w, ch = arr.shape
     bytes_per_line = 3 * w
     return QImage(arr.data, w, h, bytes_per_line, QImage.Format_RGB888).copy()
-
-
-class MaskGraphicsView(QGraphicsView):
-    """Image view with zoom/pan and brush mask editing."""
-
-    mask_changed = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._scene = QGraphicsScene(self)
-        self.setScene(self._scene)
-        self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
-        self.setDragMode(QGraphicsView.ScrollHandDrag)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
-
-        self._image_item: QGraphicsPixmapItem | None = None
-        self._overlay_item: QGraphicsPixmapItem | None = None
-
-        self._rgb: np.ndarray | None = None
-        self._mask: np.ndarray | None = None
-        self._undo_stack: list[np.ndarray] = []
-        self._redo_stack: list[np.ndarray] = []
-
-        self.tool = "view"  # view | add | erase
-        self.brush_size = 20
-        self.edited = False
-
-        self._panning = False
-        self._last_scene_pos: QPointF | None = None
-
-    def set_image_with_mask(self, rgb: np.ndarray, mask: np.ndarray | None = None):
-        self._rgb = rgb.copy()
-        if mask is None:
-            self._mask = np.zeros(rgb.shape[:2], dtype=bool)
-        else:
-            self._mask = mask.copy()
-        self._undo_stack.clear()
-        self._redo_stack.clear()
-        self.edited = False
-        self._refresh()
-
-    def set_mask(self, mask: np.ndarray):
-        self._mask = mask.copy()
-        self._refresh(fit=False)
-
-    def get_mask(self) -> np.ndarray:
-        if self._mask is None:
-            return np.zeros((1, 1), dtype=bool)
-        return self._mask.copy()
-
-    def has_image(self) -> bool:
-        return self._rgb is not None
-
-    def clear(self):
-        self._rgb = None
-        self._mask = None
-        self._scene.clear()
-        self._image_item = None
-        self._overlay_item = None
-
-    def undo(self):
-        if not self._undo_stack:
-            return
-        if self._mask is not None:
-            self._redo_stack.append(self._mask.copy())
-        self._mask = self._undo_stack.pop().copy()
-        self.edited = True
-        self._refresh(fit=False)
-        self.mask_changed.emit()
-
-    def redo(self):
-        if not self._redo_stack:
-            return
-        if self._mask is not None:
-            self._undo_stack.append(self._mask.copy())
-        self._mask = self._redo_stack.pop().copy()
-        self.edited = True
-        self._refresh(fit=False)
-        self.mask_changed.emit()
-
-    def expand_mask(self, pixels: int = 5):
-        if self._mask is None:
-            return
-        from ..core.effects import expand_mask as _expand
-
-        self._push_undo()
-        self._mask = _expand(self._mask, pixels)
-        self.edited = True
-        self._refresh(fit=False)
-        self.mask_changed.emit()
-
-    def shrink_mask(self, pixels: int = 5):
-        if self._mask is None:
-            return
-        from ..core.effects import shrink_mask as _shrink
-
-        self._push_undo()
-        self._mask = _shrink(self._mask, pixels)
-        self.edited = True
-        self._refresh(fit=False)
-        self.mask_changed.emit()
-
-    def _push_undo(self):
-        if self._mask is not None:
-            self._undo_stack.append(self._mask.copy())
-            self._redo_stack.clear()
-
-    def _refresh(self, fit: bool = True):
-        self._scene.clear()
-        self._image_item = None
-        self._overlay_item = None
-        if self._rgb is None:
-            return
-
-        qimg = numpy_to_qimage(self._rgb)
-        pix = QPixmap.fromImage(qimg)
-        self._image_item = self._scene.addPixmap(pix)
-        self._image_item.setZValue(0)
-
-        if self._mask is not None:
-            overlay = self._build_overlay_pixmap()
-            self._overlay_item = self._scene.addPixmap(overlay)
-            self._overlay_item.setZValue(1)
-
-        self._scene.setSceneRect(QRectF(pix.rect()))
-        if fit:
-            self.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
-
-    def _build_overlay_pixmap(self) -> QPixmap:
-        h, w = self._mask.shape
-        overlay = np.zeros((h, w, 4), dtype=np.uint8)
-        # red translucent overlay on masked pixels
-        overlay[self._mask] = (255, 80, 80, 120)
-        qimg = QImage(
-            overlay.data, w, h, 4 * w, QImage.Format_RGBA8888
-        ).copy()
-        return QPixmap.fromImage(qimg)
-
-    def wheelEvent(self, event: QWheelEvent):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
-        self.scale(factor, factor)
-
-    def mousePressEvent(self, event: QMouseEvent):
-        if event.button() == Qt.RightButton:
-            self._panning = True
-            self._last_scene_pos = self.mapToScene(event.position().toPoint())
-            self.setCursor(Qt.ClosedHandCursor)
-            event.accept()
-            return
-        if event.button() == Qt.LeftButton and self.tool in ("add", "erase") and self._rgb is not None:
-            self._push_undo()
-            self._paint_at(event.position())
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent):
-        if self._panning:
-            scene_pos = self.mapToScene(event.position().toPoint())
-            delta = scene_pos - self._last_scene_pos
-            self._last_scene_pos = scene_pos
-            self.horizontalScrollBar().setValue(
-                self.horizontalScrollBar().value() - int(delta.x())
-            )
-            self.verticalScrollBar().setValue(
-                self.verticalScrollBar().value() - int(delta.y())
-            )
-            event.accept()
-            return
-        if self.tool in ("add", "erase") and self._rgb is not None and event.buttons() & Qt.LeftButton:
-            self._paint_at(event.position())
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent):
-        if event.button() == Qt.RightButton and self._panning:
-            self._panning = False
-            self._last_scene_pos = None
-            self.setCursor(Qt.ArrowCursor)
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def _paint_at(self, view_pos):
-        scene_pos = self.mapToScene(view_pos.toPoint())
-        if self._rgb is None or self._mask is None:
-            return
-        h, w = self._mask.shape
-        x = int(scene_pos.x())
-        y = int(scene_pos.y())
-        r = max(1, self.brush_size // 2)
-
-        changed = False
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                if dx * dx + dy * dy > r * r:
-                    continue
-                yy = y + dy
-                xx = x + dx
-                if 0 <= yy < h and 0 <= xx < w:
-                    if self.tool == "add" and not self._mask[yy, xx]:
-                        self._mask[yy, xx] = True
-                        changed = True
-                    elif self.tool == "erase" and self._mask[yy, xx]:
-                        self._mask[yy, xx] = False
-                        changed = True
-        if changed:
-            self.edited = True
-            self._refresh(fit=False)
-            self.mask_changed.emit()
-
-
-class NoWheelComboBox(QComboBox):
-    """QComboBox that ignores mouse wheel changes."""
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-
-class NoWheelSpinBox(QSpinBox):
-    """QSpinBox that ignores mouse wheel changes."""
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-
-class NoWheelDoubleSpinBox(QDoubleSpinBox):
-    """QDoubleSpinBox that ignores mouse wheel changes."""
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-
-class CollapsibleBox(QWidget):
-    """A simple collapsible section with a title button."""
-
-    def __init__(self, title: str = "", parent=None):
-        super().__init__(parent)
-        self._toggle_button = QToolButton()
-        self._toggle_button.setText(title)
-        self._toggle_button.setCheckable(True)
-        self._toggle_button.setChecked(True)
-        self._toggle_button.setStyleSheet(
-            "QToolButton { border: none; font-weight: bold; font-size: 14px;"
-            " padding: 6px; text-align: left; }"
-            "QToolButton::menu-indicator { image: none; }"
-        )
-        self._toggle_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self._toggle_button.setArrowType(Qt.DownArrow)
-        self._toggle_button.toggled.connect(self._on_toggled)
-
-        self._content = QWidget()
-        self._content_layout = QVBoxLayout(self._content)
-        self._content_layout.setContentsMargins(8, 4, 8, 8)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self._toggle_button)
-        layout.addWidget(self._content)
-
-    def _on_toggled(self, checked: bool):
-        self._content.setVisible(checked)
-        self._toggle_button.setArrowType(Qt.DownArrow if checked else Qt.RightArrow)
-
-    def set_content_layout(self, layout):
-        """Move an existing layout into the collapsible content area."""
-        # Remove any existing items
-        while self._content_layout.count():
-            item = self._content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._content_layout.addLayout(layout)
-
-    def set_collapsed(self, collapsed: bool):
-        self._toggle_button.setChecked(not collapsed)
-
-    def is_collapsed(self) -> bool:
-        return not self._toggle_button.isChecked()
 
 
 class RenamePreviewDialog(QDialog):
@@ -376,7 +87,6 @@ class RenamePreviewDialog(QDialog):
 def pil_to_icon(img, size=56):
     """PIL image -> QIcon scaled to fit ``size`` px (aspect preserved),
     for thumbnail-wall list entries."""
-    from PIL import Image as PILImage
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     im = img
@@ -463,7 +173,11 @@ class PipelinePreviewDialog(QDialog):
         self._paths = list(paths)
         self._render = render_fn  # callable(path) -> PIL.Image | None
         self._index = 0
+        # Bounded preview cache (v1.22.3): this used to keep one full-size PIL
+        # image per visited path for the lifetime of the dialog, so flipping
+        # through 300 images held ~300 uncompressed bitmaps in memory.
         self._cache = {}
+        self._cache_max = 8
 
         lay = QVBoxLayout(self)
         self._image_label = QLabel("正在渲染预览…")
@@ -509,6 +223,9 @@ class PipelinePreviewDialog(QDialog):
         if path not in self._cache:
             img = self._render(path)
             self._cache[path] = img
+            # insertion-ordered dict: drop the oldest entry beyond the cap
+            while len(self._cache) > self._cache_max:
+                self._cache.pop(next(iter(self._cache)))
         img = self._cache[path]
         self._pos_label.setText(
             f"第 {self._index + 1}/{len(self._paths)} 张  {Path(path).name}")

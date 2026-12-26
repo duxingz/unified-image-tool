@@ -200,6 +200,11 @@ def _win(qapp, tmp_path, monkeypatch, no_dialogs, n=4):
     # identified by virtual key instead of the modifier flag
     (Qt.Key_8, Qt.KeyboardModifier.NoModifier, 0x68, -1),
     (Qt.Key_2, Qt.KeyboardModifier.NoModifier, 0x62, 1),
+    # v1.23.0: WASD navigation (default setting: both arrows and WASD)
+    (Qt.Key_W, Qt.KeyboardModifier.NoModifier, 0, -1),
+    (Qt.Key_A, Qt.KeyboardModifier.NoModifier, 0, -1),
+    (Qt.Key_S, Qt.KeyboardModifier.NoModifier, 0, 1),
+    (Qt.Key_D, Qt.KeyboardModifier.NoModifier, 0, 1),
 ])
 def test_pad_delta_recognises_navigation_keys(qapp, tmp_path, monkeypatch,
                                               no_dialogs, key, mods, vk, want):
@@ -220,7 +225,7 @@ def test_pad_delta_recognises_navigation_keys(qapp, tmp_path, monkeypatch,
     (Qt.Key_6, Qt.KeyboardModifier.NoModifier, 0),
     # numpad 5 is the centre key; letters are not ours
     (Qt.Key_5, Qt.KeyboardModifier.KeypadModifier, 0),
-    (Qt.Key_A, Qt.KeyboardModifier.NoModifier, 0),
+    (Qt.Key_Q, Qt.KeyboardModifier.NoModifier, 0),
 ])
 def test_pad_delta_ignores_non_navigation_keys(qapp, tmp_path, monkeypatch,
                                                no_dialogs, key, mods, vk):
@@ -289,3 +294,39 @@ def test_keydebug_is_gone(qapp, tmp_path, monkeypatch, no_dialogs):
                                        Qt.KeyboardModifier.KeypadModifier))
     qapp.processEvents()
     assert not (config_mod.CONFIG_DIR / "keydebug.log").exists()
+
+
+def test_nav_keys_setting_selects_arrows_or_wasd(qapp, tmp_path, monkeypatch, no_dialogs):
+    w, _ = _win(qapp, tmp_path, monkeypatch, no_dialogs)
+    w.config["nav_keys"] = "arrows"
+    assert w._pad_delta(_FakeKey(Qt.Key_W, Qt.KeyboardModifier.NoModifier, 0)) is None
+    assert w._pad_delta(_FakeKey(Qt.Key_Up, Qt.KeyboardModifier.NoModifier, 0)) == -1
+    w.config["nav_keys"] = "wasd"
+    assert w._pad_delta(_FakeKey(Qt.Key_Up, Qt.KeyboardModifier.NoModifier, 0)) is None
+    assert w._pad_delta(_FakeKey(Qt.Key_8, Qt.KeyboardModifier.KeypadModifier, 0)) is None
+    assert w._pad_delta(_FakeKey(Qt.Key_D, Qt.KeyboardModifier.NoModifier, 0)) == 1
+    w.config["nav_keys"] = "both"
+    assert w._pad_delta(_FakeKey(Qt.Key_Up, Qt.KeyboardModifier.NoModifier, 0)) == -1
+    assert w._pad_delta(_FakeKey(Qt.Key_A, Qt.KeyboardModifier.NoModifier, 0)) == -1
+
+
+def test_wasd_navigates_from_canvas_but_not_text_fields(qapp, tmp_path, monkeypatch, no_dialogs):
+    from PySide6.QtWidgets import QLineEdit
+    w, _ = _win(qapp, tmp_path, monkeypatch, no_dialogs)
+    w.show()
+    for _ in range(3):
+        qapp.processEvents()
+    monkeypatch.setattr(w, "isActiveWindow", lambda: True)
+    w.canvas.setFocus()
+    qapp.processEvents()
+    w.thumbnail_list.setCurrentRow(0)
+    qapp.sendEvent(w.canvas, QKeyEvent(QEvent.Type.KeyPress, Qt.Key_D,
+                                       Qt.KeyboardModifier.NoModifier))
+    qapp.processEvents()
+    assert w.thumbnail_list.currentRow() == 1
+    line = QLineEdit(w); line.show(); line.setFocus(); qapp.processEvents()
+    assert w.focusWidget() is line
+    qapp.sendEvent(line, QKeyEvent(QEvent.Type.KeyPress, Qt.Key_D,
+                                   Qt.KeyboardModifier.NoModifier))
+    qapp.processEvents()
+    assert w.thumbnail_list.currentRow() == 1, "typing WASD in an input must not navigate"

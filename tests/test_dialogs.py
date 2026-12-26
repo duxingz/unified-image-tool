@@ -57,3 +57,17 @@ def test_tool_panel_auto_settings_returns_english_effect(qapp):
     assert settings["auto_effect"] == "blur"
     assert settings["auto_effect"] in ("blur", "black_lines", "white_mist",
                                        "light", "pixel")
+
+
+def test_settings_dialog_nav_keys_combo_saves(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config_mod, "CONFIG_PATH", tmp_path / "config.json")
+    from app.ui.settings_dialog import SettingsDialog
+    cfg = default_config()
+    dlg = SettingsDialog(cfg)
+    values = [dlg.nav_keys_combo.itemData(i) for i in range(dlg.nav_keys_combo.count())]
+    assert values == ["both", "arrows", "wasd"]
+    assert dlg.nav_keys_combo.currentData() == "both"
+    dlg.nav_keys_combo.setCurrentIndex(2)
+    dlg._apply()
+    assert cfg["nav_keys"] == "wasd"

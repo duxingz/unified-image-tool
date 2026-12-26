@@ -51,3 +51,37 @@ def test_detect_default_input_size_runs(detector):
     img = np.zeros((256, 256, 3), dtype=np.uint8)
     dets = detector.detect(img, conf_threshold=0.5, iou_threshold=0.5)
     assert isinstance(dets, list)
+
+
+def test_nms_uses_xyxy_iou_not_xywh():
+    """Two boxes whose true xyxy IoU is 0.202 must suppress at 0.15.
+
+    Passing xyxy straight to cv2.dnn.NMSBoxes interpreted x2/y2 as w/h
+    (IoU 0.114) and kept both boxes.
+    """
+    class FakeSession:
+        def run(self, names, feeds):
+            return [self.pred[None]]
+
+    pred = np.zeros((5, 2), dtype=np.float32)
+    pred[0] = [50.0, 85.0]    # cx
+    pred[1] = [50.0, 85.0]    # cy
+    pred[2] = [100.0, 70.0]   # w
+    pred[3] = [100.0, 70.0]   # h
+    pred[4] = [0.9, 0.8]      # class score
+    det = object.__new__(ONNXDetector)
+    det.input_shape = [1, 3, "height", "width"]
+    det.input_h, det.input_w = 100, 100
+    det.input_name = "x"
+    det.output_names = ["o"]
+    det.output_shapes = [(1, 5, 2)]
+    det.model_class_names = ["vagina"]
+    det.model_class_keys = ["vagina"]
+    det.has_segmentation = False
+    session = FakeSession(); session.pred = pred
+    det.session = session
+    img = np.zeros((100, 100, 3), dtype=np.uint8)
+    dets = det.detect(img, conf_threshold=0.3, iou_threshold=0.15,
+                      allowed_classes=["vagina"], input_size=100)
+    assert len(dets) == 1
+    assert dets[0].confidence == pytest.approx(0.9)

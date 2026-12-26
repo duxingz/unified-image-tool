@@ -29,9 +29,9 @@ class SettingsDialog(QDialog):
     def __init__(self, config: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("设置")
-        # measured minimum width is ~518 (longest label + its control), so ask
-        # for that instead of a number the layout would silently override
-        self.resize(520, 660)
+        # measured minimum width is ~528 after the nav-keys row was added;
+        # leave a little slack so the widest row is never clipped
+        self.resize(540, 660)
         self.config = config
 
         cards = QVBoxLayout()
@@ -137,9 +137,18 @@ class SettingsDialog(QDialog):
         self.auto_open_check = QCheckBox("导出完成后自动打开输出文件夹")
         self.auto_open_check.setChecked(
             bool(config.get("auto_open_export_folder", False)))
+        self.nav_keys_combo = QComboBox()
+        self.nav_keys_combo.addItem("方向键 + WASD（推荐）", "both")
+        self.nav_keys_combo.addItem("仅方向键", "arrows")
+        self.nav_keys_combo.addItem("仅 WASD", "wasd")
+        self.nav_keys_combo.setCurrentIndex(
+            max(0, self.nav_keys_combo.findData(config.get("nav_keys", "both")))
+        )
 
         card_ui = SectionCard("界面")
         card_ui.add_row("主题", self.theme_combo)
+        card_ui.add_row("切换图片按键", self.nav_keys_combo,
+                        note="W/A = 上一张，S/D = 下一张；输入框和弹窗里不会抢键")
         card_ui.body.addWidget(self.dbl_click_fit_check)
         card_ui.body.addWidget(self.auto_open_check)
         cards.addWidget(card_ui)
@@ -199,6 +208,7 @@ class SettingsDialog(QDialog):
         self.theme_combo.setCurrentIndex(0)
         self.dbl_click_fit_check.setChecked(True)
         self.auto_open_check.setChecked(False)
+        self.nav_keys_combo.setCurrentIndex(0)
         QMessageBox.information(
             self, "恢复默认设置",
             "已恢复出厂默认设置，点击「确定」后生效。\n"
@@ -219,5 +229,6 @@ class SettingsDialog(QDialog):
         self.config["theme"] = self.theme_combo.currentData() or "xiaodu"
         self.config["double_click_fit"] = self.dbl_click_fit_check.isChecked()
         self.config["auto_open_export_folder"] = self.auto_open_check.isChecked()
+        self.config["nav_keys"] = self.nav_keys_combo.currentData() or "both"
         save_config(self.config)
         self.accept()
